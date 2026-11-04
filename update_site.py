@@ -29,8 +29,8 @@ from datetime import datetime
 
 import obsidian_to_web as ow
 
-SRC_DIR = Path(r"E:\psqhhh\民间秘术")
-MEDIA_DIR = Path(r"E:\psqhhh")
+SRC_DIR = Path(r"D:\psqhhh\民间秘术")
+MEDIA_DIR = Path(r"D:\psqhhh")
 
 DOCS = ow.OUTPUT_DIR
 PAGES = ow.PAGES_DIR
@@ -44,6 +44,11 @@ TAG_RE = re.compile(r'class="tag" href="\.\./tag/([^"]+)\.html"')
 TITLE_RE = re.compile(r'<h1 class="article-title">(.*?)</h1>', re.S)
 DATE_RE = re.compile(r'<div class="article-meta">\s*📅\s*([0-9]{4}-[0-9]{2}-[0-9]{2})')
 STATS_RE = re.compile(r'(<div class="stats">共 )(\d+)( 篇笔记</div>)')
+
+# 关键词自动匹配为空、或需要人工指定的笔记，在此写死标签（stem -> tags）。
+TAG_OVERRIDE = {
+    "20261031开脑屏，分辨清楚选全部白亮的，才能买": ["修炼修行"],
+}
 
 
 def render_new_notes(dry_run: bool):
@@ -61,7 +66,7 @@ def render_new_notes(dry_run: bool):
 
         raw = f.read_text(encoding="utf-8")
         content, refs = ow.process_markdown(raw)
-        tags = ow.select_tags(f.stem, raw)
+        tags = TAG_OVERRIDE.get(f.stem) or ow.select_tags(f.stem, raw)
         ed = ow.load_editorial(f.stem)
         if ed and ed[0].get("tldr"):
             desc = ed[0]["tldr"][:120]
