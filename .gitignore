@@ -5,3 +5,4 @@ __pycache__/
 *.log
 *.bak
 _srctext/
+.tmp_push/

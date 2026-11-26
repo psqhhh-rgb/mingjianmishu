@@ -38,7 +38,7 @@ def sh(*args, binary=False, cwd=None):
     return out if binary else out.decode("utf-8").strip()
 
 
-def api(token, method, path, data=None, retries=5):
+def api(token, method, path, data=None, retries=8):
     url = API + path
     body = json.dumps(data).encode("utf-8") if data is not None else None
     for attempt in range(retries):
@@ -50,23 +50,51 @@ def api(token, method, path, data=None, retries=5):
             req.add_header("User-Agent", "github-api-push")
             if body:
                 req.add_header("Content-Type", "application/json")
-            with urllib.request.urlopen(req, timeout=90) as r:
+            with urllib.request.urlopen(req, timeout=180) as r:
                 raw = r.read().decode("utf-8")
                 return json.loads(raw) if raw else {}
         except urllib.error.HTTPError as e:
-            detail = e.read().decode("utf-8", "ignore")
-            if e.code in (502, 503, 504) and attempt < retries - 1:
-                time.sleep(2 + attempt * 2); continue
+            try:
+                detail = e.read().decode("utf-8", "ignore")
+            except Exception:
+                detail = "<响应体读取中断>"
+            if e.code in (400, 401) and attempt < retries - 1:
+                # 通道偶发截断请求体（400 malformed）或瞬时鉴权失败（401）：退避重发
+                wait = 3 + attempt * 5
+                print(f"  [{e.code} 重发] 等待 {wait}s ({attempt + 1}/{retries})", flush=True)
+                time.sleep(wait); continue
             if e.code in (403, 429) and attempt < retries - 1:
                 # GitHub 二级速率限制：退避后重试
                 wait = min(90, 20 + attempt * 15)
                 print(f"  [限速 {e.code}] 等待 {wait}s 后重试 ({attempt + 1}/{retries})", flush=True)
                 time.sleep(wait); continue
-            raise RuntimeError(f"HTTP {e.code} {method} {path}: {detail}")
-        except Exception:
-            if attempt < retries - 1:
+            if e.code in (502, 503, 504) and attempt < retries - 1:
                 time.sleep(2 + attempt * 2); continue
+            raise RuntimeError(f"HTTP {e.code} {method} {path}: {detail}")
+        except Exception as e:
+            # 连接被重置、响应被截断（IncompleteRead）等：一律当瞬时故障重发
+            if attempt < retries - 1:
+                wait = 3 + attempt * 4
+                print(f"  [{type(e).__name__} 重发] 等待 {wait}s ({attempt + 1}/{retries})", flush=True)
+                time.sleep(wait); continue
             raise
+
+
+def load_cache(root):
+    p = os.path.join(root, ".git", "wb_push_cache.json")
+    try:
+        with open(p, encoding="utf-8") as f:
+            return json.load(f), p
+    except Exception:
+        return {}, p
+
+
+def save_cache(cache, path):
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(cache, f)
+    except Exception:
+        pass
 
 
 def local_blobs():
@@ -140,21 +168,34 @@ def main():
     if len(to_delete) > 200:
         sys.exit(f"中止：检测到待删除文件 {len(to_delete)} 个，疑似枚举异常，已阻止推送。")
 
+    cache, cache_path = load_cache(root)
+
     def upload(path):
         content = sh("cat-file", "blob", f"{head}:{path}", binary=True, cwd=root)
+        mode = "100755" if local[path][0] == "100755" else "100644"
+        local_sha = local[path][1]
+        # blob 是内容寻址：同一内容 sha 已上传过就直接复用（断点续传）
+        if cache.get(local_sha):
+            return {"path": path, "mode": mode, "type": "blob", "sha": cache[local_sha]}
         blob = api(token, "POST", f"/repos/{repo}/git/blobs",
                    {"content": base64.b64encode(content).decode("ascii"), "encoding": "base64"})
-        mode = "100755" if local[path][0] == "100755" else "100644"
+        cache[local_sha] = blob["sha"]
         return {"path": path, "mode": mode, "type": "blob", "sha": blob["sha"]}
 
     entries = [{"path": p, "mode": "100644", "type": "blob", "sha": None} for p in to_delete]
-    n = 0
+    n = reused = 0
     # 单线程限速上传，规避 GitHub 二级速率限制（约 60 请求/分钟）
     for p in to_upload:
+        before = len(cache)
         entries.append(upload(p)); n += 1
-        if n % 25 == 0 or n == len(to_upload):
-            print(f"  已上传 {n}/{len(to_upload)}", flush=True)
-        time.sleep(0.7)
+        if len(cache) == before:
+            reused += 1
+        if n % 5 == 0 or n == len(to_upload):
+            print(f"  已上传 {n}/{len(to_upload)}（复用缓存 {reused}）", flush=True)
+            save_cache(cache, cache_path)
+        if len(cache) > before:
+            time.sleep(1.2)
+    save_cache(cache, cache_path)
 
     tree = api(token, "POST", f"/repos/{repo}/git/trees", {"base_tree": base_tree, "tree": entries})
     who = {"name": sh("config", "user.name", cwd=root) or "push-bot",
